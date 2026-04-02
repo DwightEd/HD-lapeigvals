@@ -4,6 +4,11 @@ Loads RAGTruth llama-2-7b-chat data, extracts attention spectral features
 via teacher-forcing on a target model (e.g., Qwen3-8B, Llama3.1-8B-Instruct),
 trains logistic regression probes, and reports AUROC.
 
+Now also records 6 profiling metrics for rebuttal comparison:
+  Trainable Params, Training Time, Per-sample Inference,
+  Total FLOPs (estimated), GPU Peak Memory, GPU Utilization.
+Output: profiling_summary.json + profiling_detailed.json alongside auroc_summary.json.
+
 Usage:
     python scripts/ragtruth/run_ragtruth_experiment.py \
         --model_name /path/to/model \
@@ -16,6 +21,7 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 import gc
@@ -35,6 +41,7 @@ from hallucinations.probe_models.lr import train_logistic_regression
 
 from ragtruth_data import load_ragtruth_splits
 from teacher_forcing import extract_attention_diags, tokenize_prompt_response
+from lapeigvals_profiler import LapEigvalsProfiler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -110,6 +117,9 @@ def load_model(model_name: str, torch_dtype: str, device: str):
     return model, tokenizer
 
 
+# =====================================================================
+# CHANGED: added profiler + phase_name parameters
+# =====================================================================
 def extract_all_features(
     model,
     tokenizer,
@@ -117,6 +127,8 @@ def extract_all_features(
     labels: list[int],
     max_length: int,
     device: str,
+    profiler: LapEigvalsProfiler | None = None,
+    phase_name: str = "extraction",
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]]:
     """Extract attention and Laplacian diags for all samples.
 
@@ -128,15 +140,25 @@ def extract_all_features(
     valid_labels = []
     skipped = 0
 
-    for i, sample in enumerate(tqdm(samples, desc="Extracting features")):
+    if profiler:
+        profiler.begin_phase(phase_name)
+
+    for i, sample in enumerate(tqdm(samples, desc=f"Extracting [{phase_name}]")):
         result = tokenize_prompt_response(
             tokenizer, sample["prompt_text"], sample["response_text"], max_length
         )
         if result is None:
             skipped += 1
+            if profiler:
+                profiler.record_skip()
             continue
 
         input_ids, prompt_len = result
+        seq_len = input_ids.shape[1]
+
+        # CHANGED: profiler per-sample begin
+        if profiler:
+            profiler.begin_sample(seq_len=seq_len)
 
         try:
             attn_diag, lap_diag = extract_attention_diags(model, input_ids.to(device))
@@ -145,15 +167,25 @@ def extract_all_features(
             valid_labels.append(labels[i])
         except RuntimeError as e:
             if "out of memory" in str(e).lower():
-                logger.warning(f"OOM on sample {i} (seq_len={input_ids.shape[1]}), skipping")
+                logger.warning(f"OOM on sample {i} (seq_len={seq_len}), skipping")
                 gc.collect()
                 torch.cuda.empty_cache()
                 skipped += 1
+                if profiler:
+                    profiler.record_skip()
                 continue
             raise
 
+        # CHANGED: profiler per-sample end
+        if profiler:
+            profiler.end_sample(seq_len=seq_len)
+
         # Cleanup after every sample to prevent OOM on next
         torch.cuda.empty_cache()
+
+    # CHANGED: profiler phase end
+    if profiler:
+        profiler.end_phase()
 
     logger.info(f"Extracted features for {len(attn_diags)} samples, skipped {skipped}")
     return attn_diags, lap_diags, valid_labels
@@ -243,6 +275,9 @@ def main():
     os.makedirs(cache_dir, exist_ok=True)
     cache_file = os.path.join(cache_dir, "diags_cache.pt")
 
+    # CHANGED: initialize profiler
+    profiler = LapEigvalsProfiler(device=args.device)
+
     # 1. Load RAGTruth data
     logger.info("Loading RAGTruth data...")
     train_samples, train_labels, test_samples, test_labels, stats = load_ragtruth_splits(
@@ -277,16 +312,21 @@ def main():
         # Load model
         model, tokenizer = load_model(args.model_name, args.torch_dtype, args.device)
 
+        # CHANGED: record model config for FLOPs estimation
+        profiler.set_model_config(model)
+
         # Extract features for train set
         logger.info("Extracting features for train set...")
         train_attn_diags, train_lap_diags, valid_train_labels = extract_all_features(
-            model, tokenizer, train_samples, train_labels, args.max_length, args.device
+            model, tokenizer, train_samples, train_labels, args.max_length, args.device,
+            profiler=profiler, phase_name="extraction_train",
         )
 
         # Extract features for test set
         logger.info("Extracting features for test set...")
         test_attn_diags, test_lap_diags, valid_test_labels = extract_all_features(
-            model, tokenizer, test_samples, test_labels, args.max_length, args.device
+            model, tokenizer, test_samples, test_labels, args.max_length, args.device,
+            profiler=profiler, phase_name="extraction_test",
         )
 
         # Free model
@@ -322,10 +362,18 @@ def main():
 
     # 3. Train probes and evaluate
     logger.info("Training probes...")
+    # CHANGED: time probe training phase
+    probe_t0 = time.time()
     results = train_and_evaluate(
         all_attn_diags, all_lap_diags, all_labels, split,
         args.top_k_eigvals, args.pca_dim, args.random_seed,
     )
+    profiler.record_phase_time("probe_training", time.time() - probe_t0)
+
+    # CHANGED: record best probe's trainable params
+    best_name = max(results, key=lambda k: results[k]["metrics"]["test_auc"])
+    best_params = results[best_name]["metadata"]["trainable_params"]
+    profiler.set_best_probe(best_params, best_name)
 
     # 4. Print and save results
     print_auroc_table(results, stats)
@@ -341,6 +389,7 @@ def main():
             "train_auc": r["metrics"]["train_auc"],
             "test_auc": r["metrics"]["test_auc"],
             "test_ap": r["metrics"]["test_average_precision"],
+            "trainable_params": r["metadata"]["trainable_params"],
         }
         for name, r in results.items()
     }
@@ -348,6 +397,9 @@ def main():
     with open(summary_file, "w") as f:
         json.dump({"stats": stats, "results": auroc_summary}, f, indent=2)
     logger.info(f"AUROC summary saved to {summary_file}")
+
+    # CHANGED: save profiling data
+    profiler.save(args.output_dir)
 
 
 if __name__ == "__main__":

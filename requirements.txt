@@ -1,0 +1,9 @@
+# LapEigvals RAGTruth experiment dependencies
+# Install: pip install -r requirements.txt --break-system-packages
+
+transformers
+torch
+accelerate
+scikit-learn
+numpy
+tqdm
